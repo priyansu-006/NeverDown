@@ -1,12 +1,15 @@
 """Main orchestrator for NeverDown incident processing."""
 
 import asyncio
+import contextlib
 import re
 import sys
+import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 from uuid import UUID
 
 import httpx
@@ -26,6 +29,22 @@ from services.event_bus import PipelineEvent, event_bus
 from services.git_service import GitService
 
 logger = get_logger(__name__)
+
+# Hard pipeline time budget — fail fast rather than hang
+PIPELINE_TIMEOUT_SECONDS = 300  # 5 minutes
+
+
+@asynccontextmanager
+async def timed_stage(name: str, incident_id: Any = None):
+    """Context manager that logs per-stage elapsed time."""
+    t0 = time.perf_counter()
+    label = f"[{incident_id}] {name}" if incident_id else name
+    logger.info(f"{label}: starting")
+    try:
+        yield
+    finally:
+        elapsed = time.perf_counter() - t0
+        logger.info(f"{label}: done in {elapsed:.2f}s")
 
 
 @dataclass
@@ -102,134 +121,27 @@ class Orchestrator:
                 "Starting incident processing",
             )
             
-            # Step 1: Clone repository
-            print(f"[HEARTBEAT] {context.incident_id}: Cloning repository...")
-            sys.stdout.flush()
-            await self._clone_repository(context)
-            print(f"[HEARTBEAT] {context.incident_id}: Clone completed.")
-            sys.stdout.flush()
-            
-            # Step 1.5: Fetch GitHub Actions logs if not provided
-            print(f"[HEARTBEAT] {context.incident_id}: Fetching logs...")
-            sys.stdout.flush()
-            await self._fetch_github_actions_logs(context)
-            print(f"[HEARTBEAT] {context.incident_id}: Log fetch completed.")
-            sys.stdout.flush()
-            
-            # Step 2: Sanitize (SECRET PROTECTION)
-            print(f"[HEARTBEAT] {context.incident_id}: Starting Sanitizer...")
-            sys.stdout.flush()
-            sanitize_success = await self._run_sanitizer(context)
-            if not sanitize_success:
-                print(f"[HEARTBEAT] {context.incident_id}: Sanitizer FAILED.")
-                sys.stdout.flush()
-                await self._update_status(
-                    context.incident_id,
-                    IncidentStatus.FAILED,
-                    "Sanitization failed",
+            # Wrap entire pipeline in a hard timeout budget
+            pipeline_task = asyncio.ensure_future(self._run_pipeline(context))
+            try:
+                result = await asyncio.wait_for(
+                    asyncio.shield(pipeline_task),
+                    timeout=PIPELINE_TIMEOUT_SECONDS
                 )
-                return False
-            print(f"[HEARTBEAT] {context.incident_id}: Sanitization completed.")
-            sys.stdout.flush()
-            
-            # Step 3: Detective analysis
-            print(f"[HEARTBEAT] {context.incident_id}: Starting Detective...")
-            sys.stdout.flush()
-            detective_success = await self._run_detective(context)
-            if not detective_success:
-                print(f"[HEARTBEAT] {context.incident_id}: Detective FAILED.")
-                sys.stdout.flush()
-                await self._update_status(
-                    context.incident_id,
-                    IncidentStatus.FAILED,
-                    "Detective analysis failed",
-                )
-                return False
-            print(f"[HEARTBEAT] {context.incident_id}: Detective analysis completed.")
-            sys.stdout.flush()
-            
-            # Step 4: Reasoner (LLM analysis)
-            print(f"[HEARTBEAT] {context.incident_id}: Starting Reasoner...")
-            sys.stdout.flush()
-            reasoner_success = await self._run_reasoner(context)
-            if not reasoner_success:
-                print(f"[HEARTBEAT] {context.incident_id}: Reasoner FAILED.")
-                sys.stdout.flush()
-                await self._update_status(
-                    context.incident_id,
-                    IncidentStatus.FAILED,
-                    "Reasoner analysis failed",
-                )
-                return False
-            print(f"[HEARTBEAT] {context.incident_id}: Reasoner completed.")
-            sys.stdout.flush()
-            
-            # Step 5: Verifier (sandbox testing)
-            print(f"[HEARTBEAT] {context.incident_id}: Starting Verifier...")
-            sys.stdout.flush()
-            verifier_success = await self._run_verifier(context)
-            if not verifier_success:
-                print(f"[HEARTBEAT] {context.incident_id}: Verifier FAILED/SKIPPED.")
-                sys.stdout.flush()
-                logger.warning(
-                    "Verification skipped or failed - proceeding with unverified patch",
+                return result
+            except asyncio.TimeoutError:
+                pipeline_task.cancel()
+                logger.error(
+                    "Pipeline exceeded time budget",
                     incident_id=str(context.incident_id),
+                    budget_seconds=PIPELINE_TIMEOUT_SECONDS,
                 )
-            else:
-                print(f"[HEARTBEAT] {context.incident_id}: Verification completed.")
-                sys.stdout.flush()
-            
-            # Step 6: Publisher (create PR)
-            print(f"[HEARTBEAT] {context.incident_id}: Starting Publisher...")
-            sys.stdout.flush()
-            publisher_success = await self._run_publisher(context)
-            if not publisher_success:
                 await self._update_status(
                     context.incident_id,
                     IncidentStatus.FAILED,
-                    "PR creation failed",
+                    f"Pipeline timed out after {PIPELINE_TIMEOUT_SECONDS}s",
                 )
                 return False
-            
-            # Success!
-            # Store the branch name and PR URL for potential future updates
-            # Use a fresh session since the main session may be stale after
-            # the long pipeline run (Neon serverless closes idle connections)
-            if context.pull_request:
-                try:
-                    from database.connection import get_session
-                    async with get_session() as session:
-                        temp_repo = IncidentRepository(session)
-                        if hasattr(context.pull_request, 'branch_name') and context.pull_request.branch_name:
-                            await temp_repo.set_pr_branch(
-                                context.incident_id,
-                                context.pull_request.branch_name,
-                            )
-                        if hasattr(context.pull_request, 'pr_url') and context.pull_request.pr_url:
-                            await temp_repo.set_pr_url(
-                                context.incident_id,
-                                context.pull_request.pr_url,
-                            )
-                        await session.commit()
-                except Exception as e:
-                    logger.warning("Failed to store PR details", error=str(e))
-            
-            # Set status to AWAITING_REVIEW (human-in-the-loop)
-            await self._update_status(
-                context.incident_id,
-                IncidentStatus.AWAITING_REVIEW,
-                f"PR created: {context.pull_request.pr_url if context.pull_request else 'unknown'} - awaiting human review",
-            )
-            
-            # Publish completion event
-            await self._publish_event(
-                context.incident_id,
-                PipelineEvent.PIPELINE_COMPLETE,
-                IncidentStatus.AWAITING_REVIEW.value,
-                "Pipeline completed successfully",
-            )
-            
-            return True
         
         except Exception as e:
             logger.exception("Orchestration failed", error=str(e))
@@ -248,9 +160,98 @@ class Orchestrator:
             )
             
             return False
+    
+    async def _run_pipeline(self, context: OrchestrationContext) -> bool:
+        """Execute all pipeline stages with parallel warm-up and per-stage timing."""
+        iid = context.incident_id
         
+        # === PARALLEL PHASE 1: Clone + Fetch logs simultaneously ===
+        async with timed_stage("clone+fetch_logs", iid):
+            print(f"[HEARTBEAT] {iid}: Cloning repository & fetching logs...", flush=True)
+            await asyncio.gather(
+                self._clone_repository(context),
+                self._fetch_github_actions_logs(context),
+            )
+            print(f"[HEARTBEAT] {iid}: Clone+logs done.", flush=True)
+        
+        # === PARALLEL PHASE 2: Sanitize + pre-warm sandbox image simultaneously ===
+        async with timed_stage("sanitize+sandbox_warmup", iid):
+            print(f"[HEARTBEAT] {iid}: Sanitizing & warming sandbox...", flush=True)
+            sanitize_task = asyncio.ensure_future(self._run_sanitizer(context))
+            warmup_task = asyncio.ensure_future(self._warm_sandbox_image(context))
+            sanitize_success, _ = await asyncio.gather(sanitize_task, warmup_task)
+            if not sanitize_success:
+                print(f"[HEARTBEAT] {iid}: Sanitizer FAILED.", flush=True)
+                await self._update_status(iid, IncidentStatus.FAILED, "Sanitization failed")
+                return False
+            print(f"[HEARTBEAT] {iid}: Sanitize+warmup done.", flush=True)
+        
+        # === SEQUENTIAL PHASE: Detective → Reasoner → Verifier → Publisher ===
+        async with timed_stage("detective", iid):
+            print(f"[HEARTBEAT] {iid}: Starting Detective...", flush=True)
+            detective_success = await self._run_detective(context)
+            if not detective_success:
+                print(f"[HEARTBEAT] {iid}: Detective FAILED.", flush=True)
+                await self._update_status(iid, IncidentStatus.FAILED, "Detective analysis failed")
+                return False
+            print(f"[HEARTBEAT] {iid}: Detective done.", flush=True)
+        
+        async with timed_stage("reasoner", iid):
+            print(f"[HEARTBEAT] {iid}: Starting Reasoner...", flush=True)
+            reasoner_success = await self._run_reasoner(context)
+            if not reasoner_success:
+                print(f"[HEARTBEAT] {iid}: Reasoner FAILED.", flush=True)
+                await self._update_status(iid, IncidentStatus.FAILED, "Reasoner analysis failed")
+                return False
+            print(f"[HEARTBEAT] {iid}: Reasoner done.", flush=True)
+        
+        async with timed_stage("verifier", iid):
+            print(f"[HEARTBEAT] {iid}: Starting Verifier...", flush=True)
+            verifier_success = await self._run_verifier(context)
+            if not verifier_success:
+                print(f"[HEARTBEAT] {iid}: Verifier FAILED/SKIPPED.", flush=True)
+                logger.warning(
+                    "Verification skipped or failed - proceeding with unverified patch",
+                    incident_id=str(iid),
+                )
+            else:
+                print(f"[HEARTBEAT] {iid}: Verifier done.", flush=True)
+        
+        async with timed_stage("publisher", iid):
+            print(f"[HEARTBEAT] {iid}: Starting Publisher...", flush=True)
+            publisher_success = await self._run_publisher(context)
+        
+        try:
+            if not publisher_success:
+                await self._update_status(iid, IncidentStatus.FAILED, "PR creation failed")
+                return False
+            
+            # Store PR details
+            if context.pull_request:
+                try:
+                    from database.connection import get_session
+                    async with get_session() as session:
+                        temp_repo = IncidentRepository(session)
+                        if hasattr(context.pull_request, 'branch_name') and context.pull_request.branch_name:
+                            await temp_repo.set_pr_branch(iid, context.pull_request.branch_name)
+                        if hasattr(context.pull_request, 'pr_url') and context.pull_request.pr_url:
+                            await temp_repo.set_pr_url(iid, context.pull_request.pr_url)
+                        await session.commit()
+                except Exception as e:
+                    logger.warning("Failed to store PR details", error=str(e))
+            
+            await self._update_status(
+                iid,
+                IncidentStatus.AWAITING_REVIEW,
+                f"PR created: {context.pull_request.pr_url if context.pull_request else 'unknown'} - awaiting human review",
+            )
+            await self._publish_event(
+                iid, PipelineEvent.PIPELINE_COMPLETE, IncidentStatus.AWAITING_REVIEW.value,
+                "Pipeline completed successfully",
+            )
+            return True
         finally:
-            # Cleanup cloned repos
+            # Always clean up cloned repos
             await self._cleanup(context)
     
     async def _clone_repository(self, context: OrchestrationContext) -> None:
@@ -270,6 +271,48 @@ class Orchestrator:
             raise RuntimeError(f"Clone failed: {result.error}")
         
         context.original_repo_path = result.path
+    
+    async def _warm_sandbox_image(self, context: OrchestrationContext) -> None:
+        """Pre-warm the Docker sandbox image in parallel with sanitization.
+        
+        Calls prep_dependencies on the original cloned repo so the Docker image
+        is built and cached before the verifier needs it, shaving cold-start time.
+        """
+        try:
+            if not context.original_repo_path:
+                return  # No repo yet (should not happen in normal flow)
+            
+            repo_path = Path(context.original_repo_path)
+            
+            # Detect framework from original repo
+            framework = None
+            if (repo_path / "requirements.txt").exists() or (repo_path / "pyproject.toml").exists():
+                framework = "pytest"
+            elif (repo_path / "package.json").exists():
+                framework = "jest"
+            
+            if framework:
+                # Use verifier's own hash and sandbox logic
+                lockfile_hash = self.verifier._calculate_lockfile_hash(repo_path)
+                logger.info(
+                    "Pre-warming sandbox image",
+                    incident_id=str(context.incident_id),
+                    framework=framework,
+                    lockfile_hash=lockfile_hash[:8],
+                )
+                await self.verifier.sandbox.prep_dependencies(repo_path, framework, lockfile_hash)
+                logger.info(
+                    "Sandbox image warmed",
+                    incident_id=str(context.incident_id),
+                    framework=framework,
+                )
+        except Exception as e:
+            # Warmup failure is non-fatal — verifier will build on demand
+            logger.warning(
+                "Sandbox pre-warm failed (non-fatal)",
+                incident_id=str(context.incident_id),
+                error=str(e),
+            )
     
     async def _fetch_github_actions_logs(self, context: OrchestrationContext) -> None:
         """Fetch failed GitHub Actions workflow logs if no logs provided.
@@ -470,6 +513,7 @@ class Orchestrator:
                 incident_id=context.incident_id,
                 sanitized_repo_path=context.sanitized_repo_path,
                 detective_report=context.detective_report,
+                repo_url=context.repo_url,
             ),
             incident_id=context.incident_id,
         )

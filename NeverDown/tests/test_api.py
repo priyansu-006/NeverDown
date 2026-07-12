@@ -259,6 +259,57 @@ class TestWebhookEndpoints:
         assert response.status_code != 500
 
 
+class TestGitHubWebhookIntegration:
+    """Tests for GitHub repository webhook setup."""
+
+    @pytest.mark.asyncio
+    async def test_github_webhook_rejects_localhost_callback(self, client, monkeypatch):
+        """Webhook creation should fail fast when the backend URL is not public."""
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+        monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "secret")
+        monkeypatch.setenv("BACKEND_PUBLIC_URL", "http://localhost:8000")
+        get_settings.cache_clear()
+
+        response = await client.post(
+            "/api/v1/integrations/github/webhook",
+            json={"repo_url": "https://github.com/acme/my.repo"},
+        )
+
+        assert response.status_code == 400
+        assert "publicly reachable" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_github_webhook_uses_public_backend_url(self, client, monkeypatch):
+        """Webhook creation should use the configured public backend origin."""
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_test_token")
+        monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", "secret")
+        monkeypatch.setenv("BACKEND_PUBLIC_URL", "https://api.neverdown.dev")
+        get_settings.cache_clear()
+
+        captured = {}
+
+        async def fake_create_webhook(self, owner, repo, webhook_url, secret):
+            captured["owner"] = owner
+            captured["repo"] = repo
+            captured["webhook_url"] = webhook_url
+            captured["secret"] = secret
+            return {"id": 123, "url": webhook_url}
+
+        with patch("api.routes.integrations.GitHubClient.create_webhook", new=fake_create_webhook), patch(
+            "api.routes.integrations.store.add_monitored_repository",
+            return_value={},
+        ):
+            response = await client.post(
+                "/api/v1/integrations/github/webhook",
+                json={"repo_url": "https://github.com/acme/my.repo"},
+            )
+
+        assert response.status_code == 200
+        assert captured["webhook_url"] == "https://api.neverdown.dev/api/v1/webhooks/github"
+        assert captured["owner"] == "acme"
+        assert captured["repo"] == "my.repo"
+
+
 class TestGitHubOAuthEndpoints:
     """Tests for GitHub OAuth configuration and callback handling."""
 

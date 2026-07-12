@@ -110,4 +110,11 @@ export const api = {
       body: JSON.stringify({ repo_url }),
     });
   },
+
+  // Disconnect GitHub integration, clearing token and monitored repos
+  disconnectGithub() {
+    return request<{ status: string; message: string }>("/integrations/github/disconnect", {
+      method: "POST",
+    });
+  },
 };

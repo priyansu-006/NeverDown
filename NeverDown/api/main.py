@@ -29,9 +29,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     logger.info("Starting NeverDown API", version=settings.APP_VERSION)
     
-    # Initialize database
-    await init_db()
-    logger.info("Database initialized")
+    # Initialize database (non-fatal — server starts even if DB is unreachable)
+    try:
+        await init_db()
+        logger.info("Database initialized")
+    except Exception as exc:
+        logger.warning(
+            "Database initialization failed — running without DB. "
+            "Check DATABASE_URL in .env.",
+            error=str(exc),
+        )
     
     yield
     

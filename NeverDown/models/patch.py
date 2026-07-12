@@ -88,4 +88,5 @@ class ReasonerOutput(BaseModel):
     token_usage: Dict[str, int] = Field(default_factory=dict)
     llm_model: str = Field(default="")
     duration_ms: int = Field(default=0)
+    rag_metadata: Dict[str, int] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=datetime.utcnow)

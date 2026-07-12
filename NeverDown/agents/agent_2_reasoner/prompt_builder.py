@@ -50,13 +50,17 @@ Output your response in this EXACT format:
 <Any potential risks or side effects of this fix>
 """
 
-    def __init__(self, repo_path: str):
-        """Initialize with repository path for code reading.
+    def __init__(self, repo_path: str, repo_url: Optional[str] = None):
+        """Initialize with repository path and optional repo URL for RAG.
         
         Args:
             repo_path: Path to sanitized repository
+            repo_url: Optional repository URL
         """
         self.repo_path = Path(repo_path)
+        self.repo_url = repo_url
+        self.chunks_retrieved_count = 0
+        self.raw_lines_dumped_count = 0
     
     def build_analysis_prompt(
         self,
@@ -73,6 +77,8 @@ Output your response in this EXACT format:
             Formatted prompt string
         """
         sections = []
+        self.chunks_retrieved_count = 0
+        self.raw_lines_dumped_count = 0
         
         # Error information section
         sections.append("# Error Information\n")
@@ -94,49 +100,119 @@ Output your response in this EXACT format:
         sections.append(f"**Failure Category**: {report.failure_category.value}")
         sections.append("")
         
-        # Suspected files with code
-        total_lines = 0
+        # Try to use RAG if repo_url is available
+        use_rag = False
+        retrieved_chunks = []
         
-        if report.suspected_files:
-            sections.append("# Suspected Files\n")
-            for sf in report.suspected_files[:5]:  # Top 5 suspects
-                if total_lines >= max_code_lines:
-                    break
+        if self.repo_url:
+            try:
+                from services.codebase_index import CodebaseIndexService
+                index_service = CodebaseIndexService()
+                use_rag = True
+            except Exception as e:
+                # RAG service not available (e.g. library missing in some environments)
+                use_rag = False
                 
-                sections.append(f"## {sf.path} (Confidence: {sf.confidence:.2f})")
+        if use_rag:
+            # 1. Query error messages
+            error_queries = []
+            for error in report.errors[:3]:
+                error_queries.append(f"{error.error_type} {error.message}")
+            if error_queries:
+                combined_query = " ".join(error_queries)
+                retrieved_chunks.extend(
+                    index_service.retrieve(
+                        query=combined_query,
+                        k=3,
+                        filters={"repo_url": self.repo_url}
+                    )
+                )
                 
-                if sf.line_numbers:
-                    sections.append(f"Suspected lines: {sf.line_numbers}")
+            # 2. Query suspect files specifically
+            for sf in report.suspected_files[:3]:
+                file_query = f"{sf.path} " + " ".join(sf.evidence[:2])
+                file_chunks = index_service.retrieve(
+                    query=file_query,
+                    k=2,
+                    filters={"repo_url": self.repo_url, "file_path": sf.path}
+                )
+                retrieved_chunks.extend(file_chunks)
                 
-                if sf.evidence:
-                    sections.append("Evidence:")
-                    for ev in sf.evidence[:3]:
-                        sections.append(f"- {ev[:200]}")  # Truncate long evidence
-                
-                # Read and include file content
-                code = self._read_file_content(sf)
-                if code:
-                    lines_added = code.count('\n') + 1
-                    total_lines += lines_added
-                    sections.append(f"```\n{code}\n```")
-                
+            # 3. Query failure category
+            category_query = f"failure category {report.failure_category.value} " + " ".join(report.evidence[:2])
+            retrieved_chunks.extend(
+                index_service.retrieve(
+                    query=category_query,
+                    k=2,
+                    filters={"repo_url": self.repo_url}
+                )
+            )
+            
+            # Deduplicate chunks
+            seen = set()
+            unique_chunks = []
+            for chunk in retrieved_chunks:
+                key = (chunk["file_path"], chunk["start_line"], chunk["end_line"])
+                if key not in seen:
+                    seen.add(key)
+                    unique_chunks.append(chunk)
+            
+            self.chunks_retrieved_count = len(unique_chunks)
+            
+        # Suspected files with code
+        if use_rag and unique_chunks:
+            sections.append("# Suspected Files (RAG Context)\n")
+            for chunk in unique_chunks:
+                sections.append(f"## {chunk['file_path']} (Lines: {chunk['start_line']}-{chunk['end_line']})")
+                sections.append(f"```\n{chunk['text']}\n```")
                 sections.append("")
         else:
-            # No suspected files - provide project file listing and sample code
-            sections.append("# Project Overview\n")
-            sections.append("No specific files identified from error logs. Here is the project structure:\n")
-            
-            # Get file listing
-            file_listing = self._get_project_file_listing()
-            sections.append(f"```\n{file_listing}\n```\n")
-            
-            # Include key source files
-            sections.append("# Key Source Files\n")
-            key_files = self._get_key_source_files(max_lines=max_code_lines)
-            for file_path, content in key_files:
-                sections.append(f"## {file_path}")
-                sections.append(f"```\n{content}\n```")
-                sections.append("")
+            total_lines = 0
+            if report.suspected_files:
+                sections.append("# Suspected Files\n")
+                for sf in report.suspected_files[:5]:  # Top 5 suspects
+                    if total_lines >= max_code_lines:
+                        break
+                    
+                    sections.append(f"## {sf.path} (Confidence: {sf.confidence:.2f})")
+                    
+                    if sf.line_numbers:
+                        sections.append(f"Suspected lines: {sf.line_numbers}")
+                    
+                    if sf.evidence:
+                        sections.append("Evidence:")
+                        for ev in sf.evidence[:3]:
+                            sections.append(f"- {ev[:200]}")  # Truncate long evidence
+                    
+                    # Read and include file content
+                    code = self._read_file_content(sf)
+                    if code:
+                        lines_added = code.count('\n') + 1
+                        total_lines += lines_added
+                        self.raw_lines_dumped_count += lines_added
+                        sections.append(f"```\n{code}\n```")
+                    
+                    sections.append("")
+            else:
+                # No suspected files - provide project file listing and sample code
+                sections.append("# Project Overview\n")
+                sections.append("No specific files identified from error logs. Here is the project structure:\n")
+                
+                # Get file listing
+                file_listing = self._get_project_file_listing()
+                sections.append(f"```\n{file_listing}\n```\n")
+                
+                # Only read key source files if RAG was not used (otherwise we index-retrieved nothing and should skip raw reads)
+                if not use_rag:
+                    # Include key source files
+                    sections.append("# Key Source Files\n")
+                    key_files = self._get_key_source_files(max_lines=max_code_lines)
+                    for file_path, content in key_files:
+                        lines_added = content.count('\n') + 1
+                        self.raw_lines_dumped_count += lines_added
+                        sections.append(f"## {file_path}")
+                        sections.append(f"```\n{content}\n```")
+                        sections.append("")
         
         # Recent changes
         if report.recent_changes:

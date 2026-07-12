@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, ChevronDown, Github, Zap } from "lucide-react";
 import { usePathname, useRouter } from "next/navigation";
 
+import { createClient } from "@/lib/supabase/client";
 import DeployModal from "@/components/DeployModal";
 import { api } from "@/lib/api";
 import { getHealthToneClass, getStatusBadgeClass, INCIDENT_STATUS_LABELS } from "@/lib/status";
@@ -90,8 +91,20 @@ export default function Dashboard() {
     return () => clearInterval(intervalId);
   }, []);
 
-  const startGithubAuth = () => {
-    window.location.href = api.getGithubLoginUrl(pathname);
+  const startGithubAuth = async () => {
+    try {
+      const supabase = createClient();
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "github",
+        options: {
+          redirectTo: `${window.location.origin}/auth/callback?next=${encodeURIComponent(pathname)}`,
+        },
+      });
+      if (error) throw error;
+    } catch (err) {
+      console.error("Failed to start GitHub OAuth:", err);
+      alert(err instanceof Error ? err.message : "Failed to start GitHub OAuth");
+    }
   };
 
   const handleDeploy = async (repoUrl: string, title: string, logs: string) => {
@@ -110,6 +123,20 @@ export default function Dashboard() {
     });
     setIsDeployModalOpen(false);
     router.push("/incidents");
+  };
+
+  const handleDisconnect = async () => {
+    try {
+      await api.disconnectGithub();
+      // Refresh settings to update connection status
+      const refreshedSettings = await api.getSettings();
+      setSettings(refreshedSettings);
+      // Optionally show a toast or alert
+      alert('GitHub disconnected successfully');
+    } catch (err) {
+      console.error('Failed to disconnect GitHub:', err);
+      alert(err instanceof Error ? err.message : 'Failed to disconnect GitHub');
+    }
   };
 
   const handleExport = () => {
@@ -152,6 +179,12 @@ export default function Dashboard() {
               </button>
             ) : (
               <div className="flex gap-3">
+                <button
+                  onClick={handleDisconnect}
+                  className="flex items-center gap-2 bg-red-600 text-white px-5 py-2.5 rounded-lg text-[13px] font-bold tracking-wide hover:bg-red-700 transition-colors shadow-md"
+                >
+                  Disconnect GitHub
+                </button>
                 <button
                   onClick={() => setIsDeployModalOpen(true)}
                   className="flex items-center gap-2 bg-[#1a1a1a] text-white px-5 py-2.5 rounded-lg text-[13px] tracking-wide font-bold hover:bg-black transition-colors shadow-md"

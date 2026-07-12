@@ -193,6 +193,7 @@ class GitHubAPIError(PRManagerError):
         details = {"status_code": status_code} if status_code else {}
         super().__init__(message, details)
         self.code = "GITHUB_API_ERROR"
+        self.status_code = status_code  # expose status_code attribute for external handling
 
 
 # =============================================================================

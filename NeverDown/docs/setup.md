@@ -66,6 +66,7 @@ GITHUB_WEBHOOK_SECRET=local-webhook-secret
 Notes:
 - `GITHUB_TOKEN` and `LLM_API_KEY` are optional for basic local startup.
 - Add real values only if you want GitHub or LLM-powered flows to work locally.
+- GitHub webhook creation requires `BACKEND_PUBLIC_URL` to be a publicly reachable HTTPS URL. If you are running locally, use a tunnel URL such as `https://xxxx.ngrok-free.app` instead of `localhost`.
 - For GitHub OAuth, configure your GitHub OAuth app callback URL to exactly match `GITHUB_OAUTH_REDIRECT_URI`, or if that variable is unset, `BACKEND_PUBLIC_URL + /api/v1/auth/github/callback`.
 - Example local callback URL: `http://localhost:8000/api/v1/auth/github/callback`
 

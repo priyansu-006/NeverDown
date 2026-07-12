@@ -160,6 +160,7 @@ export interface IntegrationsStatusResponse {
 
 export interface SettingsResponse {
   agents_halted: boolean;
+  backend_public_url?: string | null;
   github: {
     connected: boolean;
     username?: string | null;
@@ -182,6 +183,7 @@ export interface SettingsResponse {
 
 export interface SettingsUpdateRequest {
   agents_halted?: boolean;
+  backend_public_url?: string;
   github_token?: string;
   github_username?: string;
   llm_provider?: string;

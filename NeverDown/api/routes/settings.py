@@ -1,6 +1,6 @@
 """Persisted operational settings and integration status."""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from config.settings import get_settings
 from models.system import IntegrationsStatusResponse, SettingsResponse, SettingsUpdateRequest
@@ -19,6 +19,12 @@ async def update_settings_payload(payload: SettingsUpdateRequest) -> SettingsRes
     updates = {}
     if payload.agents_halted is not None:
         updates["agents_halted"] = payload.agents_halted
+    if payload.backend_public_url is not None:
+        temp_settings = get_settings().model_copy(update={"BACKEND_PUBLIC_URL": payload.backend_public_url})
+        try:
+            updates["backend_public_url"] = temp_settings.webhook_public_origin()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     llm_updates = {}
     if payload.llm_provider is not None:

@@ -94,26 +94,21 @@ export default function PipelineMonitor({
   // Polling effect
   useEffect(() => {
     if (!isPolling) return;
-
-    const timer = setTimeout(() => {
-      void fetchStatus();
-    }, 0);
-
+    // Initial fetch
+    void fetchStatus();
     // Poll every 2 seconds
     const interval = setInterval(fetchStatus, 2000);
-    return () => {
-      clearTimeout(timer);
-      clearInterval(interval);
-    };
+    return () => clearInterval(interval);
   }, [isPolling, fetchStatus]);
 
-  // Elapsed time counter
+  // Elapsed time counter – stop when polling stops
   useEffect(() => {
+    if (!isPolling) return;
     const interval = setInterval(() => {
       setElapsedTime((prev) => prev + 1);
     }, 1000);
     return () => clearInterval(interval);
-  }, []);
+  }, [isPolling]);
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);

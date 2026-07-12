@@ -28,6 +28,36 @@ class CreatePRRequest:
 
 @dataclass
 class CreateBranchRequest:
+"""GitHub API client for the Publisher agent."""
+
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from config.logging_config import get_logger
+from config.settings import get_settings
+from core.exceptions import GitHubAPIError
+from models.pull_request import PRLabel, PullRequest, PullRequestStatus
+
+logger = get_logger(__name__)
+
+
+@dataclass
+class CreatePRRequest:
+    """Request to create a pull request."""
+    title: str
+    body: str
+    head_branch: str
+    base_branch: str
+    labels: List[str]
+    draft: bool = False
+
+
+@dataclass
+class CreateBranchRequest:
     """Request to create a branch."""
     branch_name: str
     base_sha: str
@@ -468,39 +498,111 @@ class GitHubClient:
         Returns:
             Tuple of (owner, repo)
         """
-        # Handle various URL formats
+        normalized = url.strip()
         patterns = [
-            r'github\.com[:/]([^/]+)/([^/.]+)',
+            r'github\.com[:/]([^/]+)/([^/?#]+)',
             r'^([^/]+)/([^/]+)$',
         ]
-        
+
         for pattern in patterns:
-            match = re.search(pattern, url)
+            match = re.search(pattern, normalized)
             if match:
-                return match.group(1), match.group(2).replace('.git', '')
-        
+                owner = match.group(1)
+                repo = match.group(2).rstrip("/")
+                if repo.endswith(".git"):
+                    repo = repo[:-4]
+                return owner, repo
+
         raise ValueError(f"Could not parse GitHub URL: {url}")
+
+    async def _get_repository(self, owner: str, repo: str) -> Dict[str, Any]:
+        """Fetch repository metadata so we can distinguish access problems from webhook issues."""
+        url = f"{self.BASE_URL}/repos/{owner}/{repo}"
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(url, headers=self.headers)
+            if response.status_code != 200:
+                raise GitHubAPIError(
+                    f"Failed to get repository info: {response.text}",
+                    status_code=response.status_code,
+                )
+            return response.json()
+
+    async def _list_webhooks(self, owner: str, repo: str) -> List[Dict[str, Any]]:
+        """List repository webhooks."""
+        url = f"{self.BASE_URL}/repos/{owner}/{repo}/hooks"
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(url, headers=self.headers)
+            if response.status_code != 200:
+                raise GitHubAPIError(
+                    f"Failed to list webhooks: {response.text}",
+                    status_code=response.status_code,
+                )
+            data = response.json()
+            return data if isinstance(data, list) else []
+
+    async def _update_webhook(
+        self,
+        owner: str,
+        repo: str,
+        hook_id: int,
+        webhook_url: str,
+        secret: str,
+    ) -> Dict[str, Any]:
+        """Update an existing webhook to match the desired configuration."""
+        url = f"{self.BASE_URL}/repos/{owner}/{repo}/hooks/{hook_id}"
+        payload = {
+            "active": True,
+            "events": [
+                "check_run",
+                "pull_request",
+                "push",
+                "workflow_run",
+            ],
+            "config": {
+                "url": webhook_url,
+                "content_type": "json",
+                "insecure_ssl": "0",
+                "secret": secret,
+            },
+        }
+
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.patch(url, headers=self.headers, json=payload)
+            if response.status_code not in (200, 201):
+                raise GitHubAPIError(
+                    f"Failed to update webhook: {response.text}",
+                    status_code=response.status_code,
+                )
+            return response.json()
+
+    async def list_user_repos(self) -> List[Dict[str, Any]]:
+        """List repositories accessible by the authenticated user.
+        Returns a list of repository metadata dictionaries.
+        """
+        url = f"{self.BASE_URL}/user/repos"
+        params = {"per_page": 100}
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.get(url, headers=self.headers, params=params)
+        if response.status_code != 200:
+            raise GitHubAPIError(
+                f"Failed to list repositories: {response.text}",
+                status_code=response.status_code,
+            )
+        return response.json()
 
     async def create_webhook(
         self,
         owner: str,
         repo: str,
-        webhook_url: str,
-        secret: str,
-    ) -> Dict[str, Any]:
-        """Create a webhook for the repository.
-        
-        Args:
-            owner: Repository owner
-            repo: Repository name
-            webhook_url: The URL to deliver payloads to
             secret: Webhook secret token
             
         Returns:
             GitHub API response dict
         """
         url = f"{self.BASE_URL}/repos/{owner}/{repo}/hooks"
-        
+
         payload = {
             "name": "web",
             "active": True,
@@ -519,6 +621,16 @@ class GitHubClient:
         }
         
         async with httpx.AsyncClient(timeout=30.0) as client:
+            repo_response = await client.get(f"{self.BASE_URL}/repos/{owner}/{repo}", headers=self.headers)
+            if repo_response.status_code == 404:
+                raise GitHubAPIError(
+                    (
+                        "GitHub repository not found or the token cannot access it. "
+                        "Verify the owner/repo path and token permissions before creating the webhook."
+                    ),
+                    status_code=404,
+                )
+
             response = await client.post(
                 url,
                 headers=self.headers,
@@ -526,16 +638,24 @@ class GitHubClient:
             )
             
             if response.status_code == 422:
-                # Webhook might already exist, try to find it
                 logger.info("Webhook might already exist, checking...", owner=owner, repo=repo)
                 get_response = await client.get(url, headers=self.headers)
                 if get_response.status_code == 200:
                     for hook in get_response.json():
                         if hook.get("config", {}).get("url") == webhook_url:
                             logger.info("Webhook found", id=hook["id"])
-                            return hook
-                            
+                            return await self._update_webhook(owner, repo, hook["id"], webhook_url, secret)
+            
             if response.status_code not in (200, 201):
+                if response.status_code == 404:
+                    raise GitHubAPIError(
+                        (
+                            "GitHub returned 404 while creating the webhook. "
+                            "This usually means the repository path is wrong or the token "
+                            "does not have access to that repository."
+                        ),
+                        status_code=404,
+                    )
                 raise GitHubAPIError(
                     f"Failed to create webhook: {response.text}",
                     status_code=response.status_code,

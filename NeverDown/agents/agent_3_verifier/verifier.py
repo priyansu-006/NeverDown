@@ -123,7 +123,7 @@ class VerifierAgent(BaseAgent[VerifierInput, VerifierOutput]):
             EnvGenerator.generate(work_dir)
             
             # Detect test framework and run tests
-            test_results = await self._run_tests(work_dir)
+            test_results = await self._run_tests(work_dir, input_data.patch)
             
             # Analyze results
             passed = sum(1 for t in test_results if t.outcome == TestOutcome.PASSED)
@@ -246,11 +246,12 @@ class VerifierAgent(BaseAgent[VerifierInput, VerifierOutput]):
             if patch_file.exists():
                 patch_file.unlink()
     
-    async def _run_tests(self, repo_path: Path) -> List[TestResult]:
-        """Detect and run tests in the repository.
+    async def _run_tests(self, repo_path: Path, patch: Patch) -> List[TestResult]:
+        """Detect, prep, and run tests in the repository.
         
         Args:
             repo_path: Path to repository
+            patch: The patch to verify
             
         Returns:
             List of test results
@@ -258,15 +259,126 @@ class VerifierAgent(BaseAgent[VerifierInput, VerifierOutput]):
         # Detect test framework
         framework = self._detect_test_framework(repo_path)
         
+        # Compute lockfile hash
+        lockfile_hash = self._calculate_lockfile_hash(repo_path)
+        
+        # 1. Dependency prep stage
+        prep_start = datetime.utcnow()
+        prep_success = await self.sandbox.prep_dependencies(repo_path, framework, lockfile_hash)
+        prep_duration = (datetime.utcnow() - prep_start).total_seconds()
+        
+        if not prep_success:
+            self.logger.warning("Dependency prep stage failed, falling back to base image")
+            
+        # 2. Targeted test selection
+        targeted_tests = self._find_targeted_tests(repo_path, patch, framework)
+        
+        # 3. Test execution stage
+        test_start = datetime.utcnow()
+        test_timeout = 90  # Realistic timeout for targeted execution
+        
         if framework == "pytest":
-            return await self._run_pytest(repo_path)
+            test_results = await self._run_pytest(repo_path, targeted_tests, timeout=test_timeout)
         elif framework == "jest":
-            return await self._run_jest(repo_path)
+            test_results = await self._run_jest(repo_path, targeted_tests, timeout=test_timeout)
         elif framework == "unittest":
-            return await self._run_unittest(repo_path)
+            test_results = await self._run_unittest(repo_path, targeted_tests, timeout=test_timeout)
         else:
             self.logger.warning("No test framework detected")
+            test_results = []
+            
+        test_duration = (datetime.utcnow() - test_start).total_seconds()
+        
+        # 4. Timing logging
+        self.logger.info(
+            "Sandbox verification timing metrics",
+            dependency_prep_duration_seconds=prep_duration,
+            test_execution_duration_seconds=test_duration,
+            total_duration_seconds=prep_duration + test_duration,
+            targeted_tests_run=len(targeted_tests),
+        )
+        
+        return test_results
+    
+    def _calculate_lockfile_hash(self, repo_path: Path) -> str:
+        """Calculate a hash of the project's lockfiles to identify dependencies."""
+        import hashlib
+        lockfiles = ["requirements.txt", "poetry.lock", "pyproject.toml", "package-lock.json", "package.json", "yarn.lock"]
+        hasher = hashlib.sha256()
+        found_any = False
+        
+        for filename in sorted(lockfiles):
+            file_path = repo_path / filename
+            if file_path.exists():
+                found_any = True
+                hasher.update(filename.encode('utf-8'))
+                try:
+                    hasher.update(file_path.read_bytes())
+                except Exception as e:
+                    self.logger.warning("Error reading lockfile for hashing", file=filename, error=str(e))
+                    
+        if not found_any:
+            return "no-lockfiles"
+        return hasher.hexdigest()[:16]
+        
+    def _find_targeted_tests(self, repo_path: Path, patch: Patch, framework: str) -> List[str]:
+        """Find test files importing/referencing files modified by the patch."""
+        targeted_tests = set()
+        changed_paths = [f.path for f in patch.files_changed]
+        
+        if not changed_paths:
             return []
+            
+        # Determine test patterns
+        if framework in ("pytest", "unittest"):
+            test_patterns = ["test_*.py", "*_test.py"]
+        elif framework == "jest":
+            test_patterns = ["*.test.js", "*.test.ts", "*.spec.js", "*.spec.ts", "**/__tests__/*.[jt]s"]
+        else:
+            return []
+            
+        # Find all test files in the repository
+        all_test_files = []
+        for pattern in test_patterns:
+            all_test_files.extend(list(repo_path.rglob(pattern)))
+            
+        for changed_rel_path in changed_paths:
+            changed_path = Path(changed_rel_path)
+            changed_name = changed_path.stem
+            
+            # If the changed file itself is a test, target it
+            is_test_file = False
+            for pattern in test_patterns:
+                if changed_path.match(pattern):
+                    is_test_file = True
+                    break
+            if is_test_file:
+                targeted_tests.add(str(changed_path.as_posix()))
+                continue
+                
+            # 1. Check naming convention
+            for test_file in all_test_files:
+                test_rel = test_file.relative_to(repo_path)
+                if changed_name.lower() in test_file.stem.lower():
+                    targeted_tests.add(str(test_rel.as_posix()))
+                    
+            # 2. Check imports/references
+            for test_file in all_test_files:
+                test_rel = test_file.relative_to(repo_path)
+                if str(test_rel.as_posix()) in targeted_tests:
+                    continue
+                try:
+                    content = test_file.read_text(encoding='utf-8', errors='ignore')
+                    for line in content.splitlines():
+                        if ("import" in line or "require" in line or "from" in line) and changed_name in line:
+                            targeted_tests.add(str(test_rel.as_posix()))
+                            break
+                except Exception as e:
+                    self.logger.warning("Error reading test file for static analysis", file=str(test_rel), error=str(e))
+                    
+        result = list(targeted_tests)
+        self.logger.info("Targeted test selection result", count=len(result), tests=result)
+        return result
     
     def _detect_test_framework(self, repo_path: Path) -> Optional[str]:
         """Detect which test framework the project uses."""
@@ -303,32 +415,42 @@ class VerifierAgent(BaseAgent[VerifierInput, VerifierOutput]):
         
         return None
     
-    async def _run_pytest(self, repo_path: Path) -> List[TestResult]:
+    async def _run_pytest(self, repo_path: Path, test_files: List[str], timeout: int) -> List[TestResult]:
         """Run pytest in sandbox."""
+        cmd = ["python", "-m", "pytest", "-v", "--tb=short"]
+        if test_files:
+            cmd.extend(test_files)
         result = await self.sandbox.run(
             str(repo_path),
-            ["sh", "-c", "pip install -q -r requirements.txt 2>/dev/null; pip install pytest; python -m pytest -v --tb=short 2>&1"],
+            cmd,
+            timeout=timeout,
         )
-        
         return self._parse_pytest_output(result)
     
-    async def _run_jest(self, repo_path: Path) -> List[TestResult]:
+    async def _run_jest(self, repo_path: Path, test_files: List[str], timeout: int) -> List[TestResult]:
         """Run jest in sandbox."""
+        cmd = ["npm", "test"]
+        if test_files:
+            cmd.extend(["--", *test_files])
         result = await self.sandbox.run(
             str(repo_path),
-            ["sh", "-c", "npm ci && npm test 2>&1"],
+            cmd,
             env={"CI": "true"},
+            timeout=timeout,
         )
-        
         return self._parse_jest_output(result)
     
-    async def _run_unittest(self, repo_path: Path) -> List[TestResult]:
+    async def _run_unittest(self, repo_path: Path, test_files: List[str], timeout: int) -> List[TestResult]:
         """Run Python unittest in sandbox."""
+        if test_files:
+            cmd = ["python", "-m", "unittest", "-v"] + test_files
+        else:
+            cmd = ["python", "-m", "unittest", "discover", "-v"]
         result = await self.sandbox.run(
             str(repo_path),
-            ["python", "-m", "unittest", "discover", "-v"],
+            cmd,
+            timeout=timeout,
         )
-        
         return self._parse_unittest_output(result)
     
     def _parse_pytest_output(self, result: SandboxResult) -> List[TestResult]:

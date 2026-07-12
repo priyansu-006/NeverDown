@@ -1,7 +1,9 @@
 """Docker sandbox runner for the Verifier agent."""
 
 import asyncio
+import hashlib
 import os
+import shutil
 import tempfile
 import uuid
 from dataclasses import dataclass, field
@@ -70,6 +72,7 @@ class SandboxRunner:
         repo_path: str,
         command: List[str],
         env: Optional[Dict[str, str]] = None,
+        timeout: Optional[int] = None,
     ) -> SandboxResult:
         """Run a command in Docker sandbox.
         
@@ -77,6 +80,7 @@ class SandboxRunner:
             repo_path: Path to code to mount
             command: Command to run [cmd, arg1, arg2, ...]
             env: Optional environment variables
+            timeout: Optional override for sandbox timeout
             
         Returns:
             SandboxResult with output and status
@@ -101,6 +105,8 @@ class SandboxRunner:
             command=command[:3],  # Log first 3 args
         )
         
+        timeout_val = timeout or self.config.timeout_seconds
+        
         try:
             proc = await asyncio.create_subprocess_exec(
                 *docker_cmd,
@@ -111,7 +117,7 @@ class SandboxRunner:
             try:
                 stdout, stderr = await asyncio.wait_for(
                     proc.communicate(),
-                    timeout=self.config.timeout_seconds,
+                    timeout=timeout_val,
                 )
                 
                 duration = (datetime.utcnow() - start_time).total_seconds()
@@ -162,6 +168,8 @@ class SandboxRunner:
             f"--cpus={self.config.cpu_limit}",
             "--pids-limit", "100",  # Limit processes
             "-v", f"{repo_path}:{self.config.work_dir}:ro",
+            "-v", "neverdown-pip-cache:/cache/pip",
+            "-v", "neverdown-npm-cache:/cache/npm",
             "--tmpfs", "/tmp:rw,exec,size=256m",
             "--tmpfs", f"{self.config.work_dir}/.cache:rw,size=128m",
             "--tmpfs", f"{self.config.work_dir}/__pycache__:rw,size=64m",
@@ -169,12 +177,15 @@ class SandboxRunner:
         ]
         
         # Add environment variables
-        if env:
-            for key, value in env.items():
-                # Never pass sensitive env vars
-                if any(s in key.lower() for s in ['secret', 'key', 'password', 'token']):
-                    continue
-                cmd.extend(["-e", f"{key}={value}"])
+        env = env or {}
+        env.setdefault("PIP_CACHE_DIR", "/cache/pip")
+        env.setdefault("npm_config_cache", "/cache/npm")
+        
+        for key, value in env.items():
+            # Never pass sensitive env vars
+            if any(s in key.lower() for s in ['secret', 'key', 'password', 'token']):
+                continue
+            cmd.extend(["-e", f"{key}={value}"])
         
         # Add security options
         cmd.extend([
@@ -187,6 +198,108 @@ class SandboxRunner:
         cmd.extend(command)
         
         return cmd
+
+    async def prep_dependencies(self, repo_path: Path, framework: Optional[str], lockfile_hash: str) -> bool:
+        """Pre-build a docker image with the repo's dependencies.
+        
+        Args:
+            repo_path: Path to repository containing lockfiles
+            framework: Detected test framework ('pytest', 'jest', 'unittest')
+            lockfile_hash: MD5/SHA hash of lockfiles for cache key
+            
+        Returns:
+            True if image build succeeded or was already cached
+        """
+        image_tag = f"neverdown-env:{lockfile_hash}"
+        
+        # Check if image already exists
+        proc = await asyncio.create_subprocess_exec(
+            "docker", "image", "inspect", image_tag,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+        if proc.returncode == 0:
+            logger.info("Docker image is already pre-warmed", image=image_tag)
+            self.config.image = image_tag
+            return True
+            
+        logger.info("Building pre-warmed sandbox image", image=image_tag, framework=framework)
+        
+        # Create temp dir for build context
+        with tempfile.TemporaryDirectory(prefix="neverdown-build-") as tmpdir:
+            tmp_path = Path(tmpdir)
+            
+            # Copy lockfiles
+            lockfiles = ["requirements.txt", "poetry.lock", "pyproject.toml", "package-lock.json", "package.json", "yarn.lock"]
+            copied_any = False
+            for f in lockfiles:
+                src = repo_path / f
+                if src.exists():
+                    shutil.copy2(src, tmp_path / f)
+                    copied_any = True
+                    
+            # Generate Dockerfile
+            dockerfile_content = ""
+            if framework in ("pytest", "unittest") or not framework:
+                dockerfile_content = f"""# syntax=docker/dockerfile:1
+FROM python:3.11-slim
+WORKDIR /app
+ENV PIP_CACHE_DIR=/cache/pip
+RUN mkdir -p /cache/pip /cache/npm
+COPY . /app/
+RUN --mount=type=cache,target=/cache/pip pip install --no-cache-dir pytest
+RUN --mount=type=cache,target=/cache/pip if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; fi
+RUN --mount=type=cache,target=/cache/pip if [ -f pyproject.toml ]; then pip install --no-cache-dir .; fi
+"""
+            elif framework == "jest":
+                dockerfile_content = f"""# syntax=docker/dockerfile:1
+FROM node:18-slim
+WORKDIR /app
+ENV npm_config_cache=/cache/npm
+RUN mkdir -p /cache/pip /cache/npm
+COPY . /app/
+RUN --mount=type=cache,target=/cache/npm if [ -f package-lock.json ]; then npm ci; else npm install; fi
+"""
+            
+            (tmp_path / "Dockerfile").write_text(dockerfile_content, encoding='utf-8')
+            
+            # Run docker build with network enabled (default for docker build)
+            build_env = os.environ.copy()
+            build_env["DOCKER_BUILDKIT"] = "1"
+            
+            proc = await asyncio.create_subprocess_exec(
+                "docker", "build", "-t", image_tag, str(tmp_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=build_env,
+            )
+            
+            try:
+                # 300s timeout for prep stage
+                stdout, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=300,
+                )
+                if proc.returncode != 0:
+                    logger.error(
+                        "Docker build failed during dependency prep",
+                        exit_code=proc.returncode,
+                        stdout=stdout.decode(errors='replace')[-1000:],
+                        stderr=stderr.decode(errors='replace')[-1000:],
+                    )
+                    return False
+                
+                logger.info("Successfully pre-warmed sandbox image", image=image_tag)
+                self.config.image = image_tag
+                return True
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                logger.error("Docker build timed out during dependency prep")
+                return False
     
     async def _kill_container(self, name: str) -> None:
         """Kill a running container."""

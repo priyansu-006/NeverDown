@@ -68,10 +68,12 @@ class SettingsResponse(BaseModel):
     github: Dict[str, object]
     llm: LLMSettings
     policies: PolicySettings
+    backend_public_url: Optional[str] = None
 
 
 class SettingsUpdateRequest(BaseModel):
     agents_halted: Optional[bool] = None
+    backend_public_url: Optional[str] = None
     github_token: Optional[str] = None
     github_username: Optional[str] = None
     llm_provider: Optional[str] = None

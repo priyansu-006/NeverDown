@@ -24,6 +24,7 @@ class ReasonerInput:
     incident_id: UUID
     sanitized_repo_path: str
     detective_report: DetectiveReport
+    repo_url: Optional[str] = None
 
 
 @dataclass
@@ -68,7 +69,7 @@ class ReasonerAgent(BaseAgent[ReasonerInput, ReasonerOutputData]):
         incident_id = incident_id or input_data.incident_id
         
         # Build prompt
-        prompt_builder = PromptBuilder(input_data.sanitized_repo_path)
+        prompt_builder = PromptBuilder(input_data.sanitized_repo_path, repo_url=input_data.repo_url)
         analysis_prompt = prompt_builder.build_analysis_prompt(input_data.detective_report)
         system_prompt = prompt_builder.get_system_prompt()
         
@@ -176,6 +177,10 @@ class ReasonerAgent(BaseAgent[ReasonerInput, ReasonerOutputData]):
                     risk_assessment=parsed.risks,
                     token_usage=response.get("usage", {}),
                     llm_model=self.settings.LLM_MODEL,
+                    rag_metadata={
+                        "chunks_retrieved": prompt_builder.chunks_retrieved_count,
+                        "raw_lines_dumped": prompt_builder.raw_lines_dumped_count
+                    }
                 )
                 
                 return AgentResult.ok(
@@ -234,6 +239,8 @@ class ReasonerAgent(BaseAgent[ReasonerInput, ReasonerOutputData]):
             return await self._call_anthropic(api_key, system_prompt, user_prompt)
         elif provider == "openai":
             return await self._call_openai(api_key, system_prompt, user_prompt)
+        elif provider in ("google", "gemini"):
+            return await self._call_gemini(api_key, system_prompt, user_prompt)
         else:
             raise LLMError(f"Unsupported LLM provider: {provider}", provider)
     
@@ -286,6 +293,63 @@ class ReasonerAgent(BaseAgent[ReasonerInput, ReasonerOutputData]):
                 raise LLMError(f"Anthropic API error: {e.response.text}", "anthropic")
             except Exception as e:
                 raise LLMError(f"Anthropic API call failed: {str(e)}", "anthropic")
+                
+    async def _call_gemini(
+        self,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Dict[str, Any]:
+        """Call Google Gemini API."""
+        model = self.settings.LLM_MODEL
+        if "gemini" not in model.lower():
+            model = "gemini-1.5-pro"
+            
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        headers = {"Content-Type": "application/json"}
+        
+        payload = {
+            "contents": [
+                {
+                    "parts": [{"text": user_prompt}]
+                }
+            ],
+            "systemInstruction": {
+                "parts": [{"text": system_prompt}]
+            },
+            "generationConfig": {
+                "temperature": self.settings.LLM_TEMPERATURE,
+                "maxOutputTokens": self.settings.LLM_MAX_TOKENS,
+            }
+        }
+        
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            try:
+                response = await client.post(url, headers=headers, json=payload)
+                response.raise_for_status()
+                data = response.json()
+                
+                content = ""
+                candidates = data.get("candidates", [])
+                if candidates:
+                    parts = candidates[0].get("content", {}).get("parts", [])
+                    for part in parts:
+                        if part.get("text"):
+                            content += part["text"]
+                            
+                usage = data.get("usageMetadata", {})
+                
+                return {
+                    "content": content,
+                    "usage": {
+                        "input_tokens": usage.get("promptTokenCount", 0),
+                        "output_tokens": usage.get("candidatesTokenCount", 0),
+                    },
+                }
+            except httpx.HTTPStatusError as e:
+                raise LLMError(f"Gemini API error: {e.response.text}", "gemini")
+            except Exception as e:
+                raise LLMError(f"Gemini API call failed: {str(e)}", "gemini")
     
     async def _call_openai(
         self,

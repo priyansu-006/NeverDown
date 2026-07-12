@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     WORKSPACE_DIR: str = "/tmp/neverdown-workspaces"
     SANITIZED_REPO_DIR: str = "/tmp/neverdown-sanitized"
     CLONE_DIR: str = "/tmp/neverdown-clones"
+    CHROMA_DB_DIR: str = "/tmp/neverdown-chroma"
+    EMBEDDING_PROVIDER: str = "local"
+    EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     
     @field_validator("ALLOWED_REPOS", mode="before")
     @classmethod
@@ -141,18 +144,59 @@ class Settings(BaseSettings):
     def backend_public_origin(self) -> str:
         """Return the canonical backend origin used in public OAuth redirects."""
         if self.BACKEND_PUBLIC_URL:
-            return self.BACKEND_PUBLIC_URL.rstrip("/")
+            return self._normalize_backend_public_url(self.BACKEND_PUBLIC_URL)
         return f"http://localhost:{self.API_PORT}"
+
+    def webhook_public_origin(self) -> str:
+        """Return the backend origin used for public GitHub webhooks."""
+        origin = self._normalize_backend_public_url(self.BACKEND_PUBLIC_URL) if self.BACKEND_PUBLIC_URL else ""
+        if not origin:
+            raise ValueError(
+                "BACKEND_PUBLIC_URL must be configured with a public HTTPS URL before creating GitHub webhooks."
+            )
+        parsed = urlsplit(origin)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in {"http", "https"} or host in {"localhost", "127.0.0.1", "::1"}:
+            raise ValueError(
+                "BACKEND_PUBLIC_URL must point to a publicly reachable http(s) URL, not localhost."
+            )
+
+        return origin
 
     def github_oauth_redirect_uri(self) -> str:
         """Return the exact redirect URI that must match the GitHub OAuth app."""
         if self.GITHUB_OAUTH_REDIRECT_URI:
-            return self.GITHUB_OAUTH_REDIRECT_URI.rstrip("/")
+            return self._normalize_backend_public_url(self.GITHUB_OAUTH_REDIRECT_URI)
         return f"{self.backend_public_origin()}{self.API_PREFIX}/auth/github/callback"
+
+    def _normalize_backend_public_url(self, url: str) -> str:
+        """Normalize a backend URL to its stable base origin or base path."""
+        value = url.strip().rstrip("/")
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return value
+
+        path = parsed.path.rstrip("/")
+        api_prefix = self.API_PREFIX.rstrip("/")
+        if not path or path == api_prefix:
+            normalized_path = ""
+        elif path.endswith(api_prefix):
+            normalized_path = path[: -len(api_prefix)]
+            if normalized_path == "/":
+                normalized_path = ""
+        else:
+            normalized_path = path
+
+        return urlunsplit((parsed.scheme, parsed.netloc, normalized_path, "", ""))
 
 
 def _load_runtime_overrides() -> dict:
-    state_path = Path(".runtime/frontend_state.json")
+    import sys
+    import os
+    if "pytest" in sys.modules or os.environ.get("TESTING") == "true":
+        state_path = Path(".runtime/frontend_state_test.json")
+    else:
+        state_path = Path(".runtime/frontend_state.json")
     if not state_path.exists():
         return {}
 
@@ -166,6 +210,7 @@ def _load_runtime_overrides() -> dict:
     github_settings = state.get("integrations", {}).get("github", {})
     return {
         "AGENTS_HALTED": state.get("settings", {}).get("agents_halted"),
+        "BACKEND_PUBLIC_URL": state.get("settings", {}).get("backend_public_url"),
         "LLM_PROVIDER": llm_settings.get("provider"),
         "LLM_API_KEY": llm_settings.get("api_key"),
         "LLM_MODEL": llm_settings.get("model"),

@@ -1,11 +1,13 @@
 """Sanitizer agent - Security gatekeeper for NeverDown."""
 
+import asyncio
+import hashlib
 import os
 import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 from uuid import UUID
 
 from agents.base_agent import AgentResult, BaseAgent
@@ -57,6 +59,10 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
         self.settings = get_settings()
         self.pattern_matcher = PatternMatcher()
         self.redactor = Redactor()
+        # Content-hash cache: maps (file_path_str) -> (content_sha256, entries)
+        # Persists across calls within the same process lifetime.
+        self._file_hash_cache: Dict[str, Tuple[str, list]] = {}
+        self._scan_semaphore: Optional[asyncio.Semaphore] = None
     
     async def execute(
         self,
@@ -168,7 +174,7 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
         incident_id: UUID,
         include_entropy: bool,
     ) -> SanitizationReport:
-        """Recursively sanitize all files in directory.
+        """Recursively sanitize all files in directory, in parallel.
         
         Args:
             directory: Directory to sanitize (in place)
@@ -178,65 +184,69 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
         Returns:
             Sanitization report
         """
-        all_entries: List[SanitizationEntry] = []
-        files_scanned = 0
-        by_severity: Dict[str, int] = {}
-        by_type: Dict[str, int] = {}
-        entropy_detections = 0
-        pattern_matches = 0
+        # Create bounded semaphore (max 8 concurrent scans)
+        if self._scan_semaphore is None:
+            self._scan_semaphore = asyncio.Semaphore(8)
         
-        # Walk directory
+        # Walk directory and collect eligible files
+        eligible_files: List[Tuple[Path, str]] = []
         for root, dirs, files in os.walk(directory):
             # Performance: Skip hidden and dependency directories
             ignored_dirs = {
-                'node_modules', 'dist', '.next', 'build', 
+                'node_modules', 'dist', '.next', 'build',
                 'venv', '.venv', '__pycache__', 'out', '.vercel'
             }
             dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ignored_dirs]
             
             for filename in files:
                 file_path = Path(root) / filename
-                rel_path = file_path.relative_to(directory)
+                rel_path = str(file_path.relative_to(directory))
                 
-                # Check if we should scan this file
-                if not self.pattern_matcher.should_scan_file(str(rel_path)):
+                if not self.pattern_matcher.should_scan_file(rel_path):
                     continue
-                
-                # Skip binary files
                 if self._is_binary_file(file_path):
                     continue
                 
+                eligible_files.append((file_path, rel_path))
+        
+        async def _scan_one(file_path: Path, rel_path: str) -> List[SanitizationEntry]:
+            async with self._scan_semaphore:
                 try:
-                    entries = await self._sanitize_file(
-                        file_path,
-                        str(rel_path),
-                        include_entropy,
-                    )
-                    
-                    files_scanned += 1
-                    all_entries.extend(entries)
-                    
-                    # Update counts
-                    for entry in entries:
-                        by_severity[entry.severity] = by_severity.get(entry.severity, 0) + 1
-                        by_type[entry.secret_type] = by_type.get(entry.secret_type, 0) + 1
-                        
-                        if entry.secret_type == "high_entropy":
-                            entropy_detections += 1
-                        else:
-                            pattern_matches += 1
-                
+                    return await self._sanitize_file(file_path, rel_path, include_entropy)
                 except Exception as e:
                     self.logger.warning(
                         "Failed to sanitize file",
-                        file=str(rel_path),
+                        file=rel_path,
                         error=str(e),
                     )
+                    return []
+        
+        # Run all file scans concurrently
+        results = await asyncio.gather(
+            *[_scan_one(fp, rp) for fp, rp in eligible_files]
+        )
+        
+        # Merge results
+        all_entries: List[SanitizationEntry] = []
+        by_severity: Dict[str, int] = {}
+        by_type: Dict[str, int] = {}
+        entropy_detections = 0
+        pattern_matches = 0
+        
+        for entries in results:
+            all_entries.extend(entries)
+            for entry in entries:
+                by_severity[entry.severity] = by_severity.get(entry.severity, 0) + 1
+                by_type[entry.secret_type] = by_type.get(entry.secret_type, 0) + 1
+                if entry.secret_type == "high_entropy":
+                    entropy_detections += 1
+                else:
+                    pattern_matches += 1
         
         return SanitizationReport(
             incident_id=incident_id,
             sanitized_repo_path=str(directory),
-            total_files_scanned=files_scanned,
+            total_files_scanned=len(eligible_files),
             total_secrets_found=len(all_entries),
             entries=all_entries,
             high_entropy_detections=entropy_detections,
@@ -252,7 +262,7 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
         rel_path: str,
         include_entropy: bool,
     ) -> List[SanitizationEntry]:
-        """Sanitize a single file.
+        """Sanitize a single file, with content-hash caching to skip unchanged files.
         
         Args:
             file_path: Absolute path to file
@@ -265,16 +275,30 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
         entries: List[SanitizationEntry] = []
         
         try:
-            content = file_path.read_text(encoding='utf-8', errors='replace')
+            content = await asyncio.to_thread(
+                file_path.read_text, encoding='utf-8', errors='replace'
+            )
         except Exception:
             return entries
+        
+        # Content-hash cache: skip re-scanning files that haven't changed
+        content_sha = hashlib.sha256(content.encode('utf-8', errors='replace')).hexdigest()
+        cache_key = str(file_path)
+        
+        if cache_key in self._file_hash_cache:
+            cached_sha, cached_entries = self._file_hash_cache[cache_key]
+            if cached_sha == content_sha:
+                # File unchanged — skip re-scan (content already redacted on first pass)
+                return list(cached_entries)
         
         # Special handling for .env files
         if file_path.name.startswith('.env') or file_path.suffix == '.env':
             redacted_content, env_entries = self.redactor.redact_env_file(content)
             
             if env_entries:
-                file_path.write_text(redacted_content, encoding='utf-8')
+                await asyncio.to_thread(
+                    file_path.write_text, redacted_content, encoding='utf-8'
+                )
                 
                 for entry in env_entries:
                     entries.append(SanitizationEntry(
@@ -285,6 +309,7 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
                         severity=entry.severity,
                     ))
             
+            self._file_hash_cache[cache_key] = (content_sha, list(entries))
             return entries
         
         # Pattern-based detection
@@ -300,13 +325,16 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
                     matches.append(em)
         
         if not matches:
+            self._file_hash_cache[cache_key] = (content_sha, [])
             return entries
         
         # Redact all matches
         result = self.redactor.redact(content, matches)
         
         # Write redacted content
-        file_path.write_text(result.redacted_content, encoding='utf-8')
+        await asyncio.to_thread(
+            file_path.write_text, result.redacted_content, encoding='utf-8'
+        )
         
         # Create entries
         for redaction in result.redactions:
@@ -318,6 +346,7 @@ class SanitizerAgent(BaseAgent[SanitizeInput, SanitizeOutput]):
                 severity=redaction.severity,
             ))
         
+        self._file_hash_cache[cache_key] = (content_sha, list(entries))
         return entries
     
     def _is_binary_file(self, file_path: Path) -> bool:
