@@ -1,7 +1,7 @@
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, Depends
+from fastapi import APIRouter, HTTPException, Depends, Query
 from pydantic import BaseModel
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 
 from config.settings import get_settings, Settings
 from agents.agent_4_publisher.github_client import GitHubClient

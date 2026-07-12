@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { motion } from 'framer-motion';
 
 import { getAuthEntryHref } from "@/lib/auth-flow";
+import { Show, SignInButton, SignUpButton, UserButton } from "@clerk/nextjs";
 
 export default function LandingPage() {
   const [isScrolled, setIsScrolled] = useState(false);
@@ -35,10 +36,20 @@ export default function LandingPage() {
           </nav>
         </div>
         <div className="flex items-center gap-6 text-sm font-medium">
-          <Link href={getAuthEntryHref("/dashboard")} className="text-gray-600 hover:text-black transition-colors font-bold">Login</Link>
-          <Link href={getAuthEntryHref("/dashboard")} className="bg-[#111] text-white px-5 py-2.5 rounded-md hover:bg-black transition-colors flex items-center gap-2">
-            Get early access <span className="text-[#ff6b00]">→</span>
-          </Link>
+          <Show when="signed-out">
+            <SignInButton mode="modal">
+              <button className="text-gray-600 hover:text-black transition-colors font-bold">Login</button>
+            </SignInButton>
+            <SignUpButton mode="modal">
+              <button className="bg-[#111] text-white px-5 py-2.5 rounded-md hover:bg-black transition-colors flex items-center gap-2">
+                Get early access <span className="text-[#ff6b00]">→</span>
+              </button>
+            </SignUpButton>
+          </Show>
+          <Show when="signed-in">
+            <Link href="/dashboard" className="text-gray-600 hover:text-black transition-colors font-bold">Dashboard</Link>
+            <UserButton afterSignOutUrl="/" />
+          </Show>
         </div>
       </header>
 
@@ -58,9 +69,18 @@ export default function LandingPage() {
               can rely on every single night.
             </p>
             
-            <Link href={getAuthEntryHref("/dashboard")} className="bg-[#111] text-white px-8 py-4 rounded-lg text-lg font-medium hover:bg-black transition-colors flex items-center gap-3 shadow-xl shadow-black/5">
-              Try it Now <span className="bg-[#ff6b00] text-white w-6 h-6 flex items-center justify-center rounded text-sm">→</span>
-            </Link>
+            <Show when="signed-out">
+              <SignUpButton mode="modal">
+                <button className="bg-[#111] text-white px-8 py-4 rounded-lg text-lg font-medium hover:bg-black transition-colors flex items-center gap-3 shadow-xl shadow-black/5">
+                  Try it Now <span className="bg-[#ff6b00] text-white w-6 h-6 flex items-center justify-center rounded text-sm">→</span>
+                </button>
+              </SignUpButton>
+            </Show>
+            <Show when="signed-in">
+              <Link href="/dashboard" className="bg-[#111] text-white px-8 py-4 rounded-lg text-lg font-medium hover:bg-black transition-colors flex items-center gap-3 shadow-xl shadow-black/5">
+                Go to Dashboard <span className="bg-[#ff6b00] text-white w-6 h-6 flex items-center justify-center rounded text-sm">→</span>
+              </Link>
+            </Show>
           </div>
           
           <div className="relative w-full h-[400px] lg:h-[500px] rounded-2xl shadow-xl overflow-hidden mt-8 lg:mt-0 ring-1 ring-gray-100 border border-gray-200 bg-white">

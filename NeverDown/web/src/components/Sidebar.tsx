@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { UserButton, Show } from "@clerk/nextjs";
 
 export default function Sidebar() {
   const pathname = usePathname();
@@ -47,6 +48,11 @@ export default function Sidebar() {
 
       {/* Footer Version Info */}
       <div className="p-6">
+        <Show when="signed-in">
+          <div className="mb-4 flex justify-center">
+            <UserButton afterSignOutUrl="/" />
+          </div>
+        </Show>
         <div className="bg-[#1f1f1f] rounded-lg p-4 border border-[#2a2a2a]">
            <div className="text-[10px] text-gray-500 font-medium uppercase tracking-wider mb-2">Current Version</div>
            <div className="text-xs text-gray-300 font-mono">v1.0</div>

@@ -73,33 +73,7 @@ class RuntimeStateStore:
         merged = self._default_state()
         _deep_merge(merged, state)
         return merged
-                    "provider": settings.LLM_PROVIDER,
-                    "api_key": llm_api_key,
-                    "model": settings.LLM_MODEL,
-                    "max_tokens": settings.LLM_MAX_TOKENS,
-                    "temperature": settings.LLM_TEMPERATURE,
-                    "prompt_overlay": None,
-                },
-                "policies": {
-                    "auto_approve_low_risk_patches": False,
-                    "require_manual_review_for_database_changes": True,
-                    "alert_on_critical_failures": False,
-                },
-            },
-        }
 
-    def load(self) -> Dict[str, Any]:
-        if not self.path.exists():
-            state = self._default_state()
-            self.save(state)
-            return state
-
-        with self.path.open("r", encoding="utf-8") as handle:
-            state = json.load(handle)
-
-        merged = self._default_state()
-        _deep_merge(merged, state)
-        return merged
 
     def save(self, state: Dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)

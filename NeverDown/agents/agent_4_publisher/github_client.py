@@ -28,36 +28,6 @@ class CreatePRRequest:
 
 @dataclass
 class CreateBranchRequest:
-"""GitHub API client for the Publisher agent."""
-
-import re
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Dict, List, Optional
-
-import httpx
-
-from config.logging_config import get_logger
-from config.settings import get_settings
-from core.exceptions import GitHubAPIError
-from models.pull_request import PRLabel, PullRequest, PullRequestStatus
-
-logger = get_logger(__name__)
-
-
-@dataclass
-class CreatePRRequest:
-    """Request to create a pull request."""
-    title: str
-    body: str
-    head_branch: str
-    base_branch: str
-    labels: List[str]
-    draft: bool = False
-
-
-@dataclass
-class CreateBranchRequest:
     """Request to create a branch."""
     branch_name: str
     base_sha: str
@@ -596,6 +566,15 @@ class GitHubClient:
         self,
         owner: str,
         repo: str,
+        webhook_url: str,
+        secret: str,
+    ) -> Dict[str, Any]:
+        """Create a webhook.
+        
+        Args:
+            owner: Repository owner
+            repo: Repository name
+            webhook_url: Webhook URL
             secret: Webhook secret token
             
         Returns:
