@@ -73,6 +73,23 @@ export default function MonitorPage() {
             <span className="text-sm font-mono text-blue-500">{elapsedSeconds === null ? "Unavailable" : formatElapsedSeconds(elapsedSeconds)}</span>
           </div>
 
+          {!isTerminal && status && status.status !== "failed" && (
+            <button
+              onClick={async () => {
+                try {
+                  await api.stopIncident(incidentId);
+                  void fetchStatus();
+                } catch (err) {
+                  alert(err instanceof Error ? err.message : "Failed to stop incident");
+                }
+              }}
+              className="flex items-center gap-2 px-3 py-1 rounded-full border bg-red-500/10 border-red-500/20 text-red-500 hover:bg-red-500/20 transition-colors"
+            >
+              <XCircle className="w-4 h-4" />
+              <span className="text-sm font-semibold">Stop Pipeline</span>
+            </button>
+          )}
+
           {status && (
             <div className={`
               flex items-center gap-2 px-3 py-1 rounded-full border

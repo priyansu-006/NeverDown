@@ -37,6 +37,10 @@ async def verify_api_key(
     # Allow browser-driven dashboard actions from the lightweight app session.
     if request.cookies.get(APP_SESSION_COOKIE) == "active":
         return APP_SESSION_COOKIE
+        
+    # Allow local frontend during development to bypass strict API key checks
+    if settings.DEBUG and request.headers.get("origin") == "http://localhost:3000":
+        return "local_dev_bypass"
     
     expected_key = settings.API_KEY.get_secret_value()
     

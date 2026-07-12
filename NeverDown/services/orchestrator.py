@@ -697,6 +697,11 @@ class Orchestrator:
                 incident = await temp_repo.get(incident_id)
                 old_status = incident.status if incident else "unknown"
                 
+                # Check if it was manually stopped/cancelled
+                if incident and incident.status == IncidentStatus.FAILED and status != IncidentStatus.FAILED:
+                    logger.warning("Attempted to update status of a FAILED incident. Aborting pipeline.")
+                    raise RuntimeError("Pipeline execution aborted because incident status is FAILED.")
+                
                 await temp_repo.update_status(incident_id, status)
                 
                 # Add timeline event for real-time log display

@@ -180,6 +180,16 @@ async def github_callback(
     store.update_github_auth(access_token, username)
     get_settings.cache_clear()
 
-    return _redirect_with_cleared_oauth_cookies(
+    response = _redirect_with_cleared_oauth_cookies(
         _build_frontend_redirect_url(settings, next_path, "connected", username=username)
     )
+    # Set the session cookie so the browser is authenticated for dashboard actions
+    response.set_cookie(
+        "neverdown_app_session",
+        "active",
+        httponly=True,
+        max_age=86400 * 7,  # 7 days
+        path="/",
+        samesite="lax",
+    )
+    return response

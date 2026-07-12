@@ -42,6 +42,8 @@ export default function IncidentHistory() {
     };
 
     load();
+    const interval = setInterval(load, 5000);
+    return () => clearInterval(interval);
   }, []);
 
   const filteredIncidents = useMemo(() => {

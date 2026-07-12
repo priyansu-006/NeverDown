@@ -510,6 +510,37 @@ async def retry_incident(
     return incident.to_response()
 
 
+@router.post("/incidents/{incident_id}/stop", response_model=IncidentResponse)
+async def stop_incident(
+    incident_id: UUID,
+    db: AsyncSession = Depends(get_db_session),
+):
+    """Stop a running incident pipeline."""
+    repo = IncidentRepository(db)
+    
+    try:
+        incident = await repo.get_by_id(incident_id)
+    except IncidentNotFoundError:
+        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+        
+    if incident.status in (IncidentStatus.RESOLVED, IncidentStatus.COMPLETED, IncidentStatus.FAILED):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot stop incident with terminal status {incident.status.value}",
+        )
+        
+    await repo.update_status(incident_id, IncidentStatus.FAILED)
+    await repo.add_timeline_event(
+        incident_id,
+        "CANCELLED_BY_USER",
+        {"message": "Pipeline execution was stopped by the user."},
+    )
+    await db.commit()
+    
+    incident = await repo.get_by_id(incident_id)
+    return incident.to_response()
+
+
 @router.delete("/incidents/{incident_id}", status_code=204)
 async def delete_incident(
     incident_id: UUID,

@@ -86,6 +86,11 @@ export const api = {
       method: "POST",
     });
   },
+  stopIncident(id: string) {
+    return request<IncidentResponse>(`/incidents/${id}/stop`, {
+      method: "POST",
+    });
+  },
   getDashboardSummary() {
     return request<DashboardSummaryResponse>("/dashboard/summary");
   },
